@@ -1,0 +1,121 @@
+Employee ID;Dept;City;Tenure;Monthly Salary
+A0;HR Ops;Noida;3.9;48252
+A1;Finance;Bengaluru;5.8;105295
+A2;Customer Support;Bengaluru;3.5;89211
+A3;Engineering;Noida;6.3;85251
+A4;HR Ops;Pune;6.0;45331
+A5;Customer Support;Noida;5.7;69326
+A6;HR Ops;Noida;5.5;50572
+A7;HR Ops;Bengaluru;2.1;99103
+A8;Sales;Pune;2.6;59504
+A9;HR Ops;Pune;6.4;49828
+A10;HR Ops;Bengaluru;0.8;65647
+A11;Customer Support;Bengaluru;1.9;119057
+A12;Customer Support;Noida;2.6;41830
+A13;Engineering;Pune;5.6;73487
+A14;Customer Support;Pune;0.3;104903
+A15;HR Ops;Pune;1.6;86751
+A16;Customer Support;Noida;0.9;44330
+A17;Customer Support;Pune;2.3;53769
+A18;HR Ops;Pune;4.2;31786
+A19;Sales;Noida;1.2;94766
+A20;Sales;Pune;4.6;100222
+A21;Sales;Pune;3.2;87151
+A22;Sales;Bengaluru;5.8;32754
+A23;Engineering;Pune;4.9;92123
+A24;Customer Support;Pune;0.5;90666
+A25;Customer Support;Pune;2.7;45473
+A26;Finance;Pune;7.0;44870
+A27;Customer Support;Noida;6.4;34510
+A28;Engineering;Bengaluru;7.7;89386
+A29;Customer Support;Pune;6.9;98950
+A30;Customer Support;Bengaluru;3.7;73470
+A31;HR Ops;Pune;5.0;105023
+A32;Engineering;Bengaluru;1.6;107317
+A33;Sales;Noida;7.5;67570
+A34;Customer Support;Pune;1.5;61050
+A35;Finance;Bengaluru;7.3;72082
+A36;Sales;Bengaluru;6.6;89830
+A37;HR Ops;Bengaluru;3.3;100383
+A38;Sales;Bengaluru;3.7;100617
+A39;Finance;Pune;6.9;45787
+A40;Engineering;Pune;6.2;84956
+A41;Sales;Pune;7.5;33607
+A42;Sales;Bengaluru;8.0;86111
+A43;Finance;Noida;0.3;80028
+A44;Finance;Bengaluru;4.4;61955
+A45;Finance;Pune;6.6;61300
+A46;Customer Support;Bengaluru;0.7;35167
+A47;Customer Support;Bengaluru;2.6;82072
+A48;Engineering;Noida;7.6;105013
+A49;Finance;Pune;2.5;88548
+A50;Finance;Noida;3.2;114769
+A51;Customer Support;Pune;3.4;93987
+A52;Engineering;Noida;5.6;41009
+A53;HR Ops;Bengaluru;7.8;42703
+A54;Engineering;Pune;7.4;63310
+A55;Finance;Pune;7.2;82581
+A56;Engineering;Pune;5.7;40704
+A57;HR Ops;Bengaluru;5.6;54269
+A58;Engineering;Bengaluru;1.6;91636
+A59;Engineering;Bengaluru;5.1;37654
+A60;Finance;Noida;6.5;84677
+A61;Sales;Pune;3.1;43204
+A62;HR Ops;Pune;0.3;113437
+A63;Finance;Pune;2.9;44297
+A64;HR Ops;Pune;5.2;74902
+A65;Engineering;Bengaluru;0.0;44560
+A66;Customer Support;Pune;7.0;65210
+A67;Engineering;Bengaluru;1.4;50339
+A68;Engineering;Pune;7.4;93635
+A69;Finance;Noida;2.3;91093
+A70;HR Ops;Noida;0.2;95603
+A71;Customer Support;Noida;4.8;59183
+A72;Sales;Pune;0.1;48662
+A73;Customer Support;Bengaluru;5.4;59004
+A74;Finance;Pune;0.5;33466
+A75;Finance;Bengaluru;0.4;36766
+A76;Finance;Noida;7.2;53508
+A77;Customer Support;Bengaluru;1.4;81981
+A78;Engineering;Noida;0.5;89610
+A79;HR Ops;Noida;6.7;112451
+A80;Engineering;Noida;6.0;54498
+A81;HR Ops;Pune;4.0;116746
+A82;Finance;Noida;2.7;50216
+A83;Engineering;Pune;7.0;79179
+A84;Customer Support;Bengaluru;6.9;76203
+A85;Engineering;Noida;2.0;78525
+A86;Sales;Noida;2.2;80799
+A87;Finance;Noida;0.0;84715
+A88;Sales;Noida;6.8;66966
+A89;Engineering;Noida;7.7;32654
+A90;Sales;Noida;3.6;54643
+A91;Customer Support;Pune;1.3;47884
+A92;Sales;Pune;6.4;87368
+A93;Engineering;Pune;1.1;61358
+A94;HR Ops;Pune;2.1;112245
+A95;HR Ops;Bengaluru;7.3;109505
+A96;Customer Support;Bengaluru;3.1;119807
+A97;Customer Support;Pune;7.7;92943
+A98;Engineering;Noida;1.4;40826
+A99;HR Ops;Noida;3.3;69976
+A100;Finance;Noida;2.6;106669
+A101;Sales;Bengaluru;3.8;83836
+A102;Sales;Pune;7.5;62429
+A103;HR Ops;Bengaluru;7.5;37445
+A104;Finance;Bengaluru;0.6;112675
+A105;Customer Support;Bengaluru;7.2;43503
+A106;Sales;Noida;6.0;42161
+A107;Customer Support;Noida;3.5;73529
+A108;HR Ops;Noida;5.0;93471
+A109;HR Ops;Bengaluru;7.9;74132
+A110;Finance;Bengaluru;5.5;40312
+A111;HR Ops;Bengaluru;1.1;62850
+A112;Sales;Pune;4.0;65081
+A113;Engineering;Pune;5.5;113567
+A114;Sales;Pune;7.9;103822
+A115;HR Ops;Bengaluru;0.0;58594
+A116;HR Ops;Noida;2.5;91924
+A117;Customer Support;Pune;1.0;63686
+A118;Sales;Pune;5.1;42180
+A119;Finance;Noida;6.3;61697
