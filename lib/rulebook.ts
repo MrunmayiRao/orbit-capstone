@@ -160,6 +160,7 @@ export const EXIT_REASON_PATTERNS: [DriverKey, RegExp][] = [
 ];
 
 export const MAPPING_FIELDS: Record<string, string> = {
+  team: "Team / Unit",
   department: "Department",
   location: "Location",
   manager: "Manager",
@@ -173,7 +174,7 @@ export const MAPPING_FIELDS: Record<string, string> = {
   promotion: "Last promotion",
 };
 
-export const LABEL_FIELDS = ["department", "location", "role"] as const; // their values can appear on screen
+export const LABEL_FIELDS = ["team", "department", "location", "role"] as const; // their values can appear on screen
 
 export const CLIMATE: Record<Rag, [string, string, string]> = {
   RED: [

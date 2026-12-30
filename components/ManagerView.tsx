@@ -1,22 +1,22 @@
 "use client";
 
 import { useState } from "react";
-import { rankDrivers, type Dataset } from "@/lib/retentionEngine";
+import type { DimensionView } from "@/lib/retentionEngine";
 import { CLIMATE, DRIVERS, OTHER, RAG, type DriverKey } from "@/lib/rulebook";
 import PromptCards from "./PromptCards";
 import { Card, PrivacyMask, SectionTitle } from "./ui";
 
 // Calm, zero-chart view. No risk numbers, no cross-team ranking (Rulebook Section 3).
-export default function ManagerView({ data }: { data: Dataset }) {
+export default function ManagerView({ dimension }: { dimension: DimensionView }) {
   // Alphabetical: ordering by risk would be a cross-team ranking
-  const teams = data.teams.filter((t) => t.team !== OTHER).sort((a, b) => a.team.localeCompare(b.team));
+  const teams = dimension.teams.filter((t) => t.team !== OTHER).sort((a, b) => a.team.localeCompare(b.team));
   const [picked, setPicked] = useState<string | null>(null);
   if (!teams.length) return <PrivacyMask />;
   const team = teams.find((t) => t.team === picked) ?? teams[0];
   const rag = team.rag;
   const [title, climate, cadence] = CLIMATE[rag];
 
-  const drivers: DriverKey[] = rankDrivers(data, team.team, rag).map((r) => r.driver);
+  const drivers: DriverKey[] = team.drivers.map((r) => r.driver);
   for (const d of ["growth", "manager"] as DriverKey[]) if (!drivers.includes(d)) drivers.push(d); // always two areas
 
   return (

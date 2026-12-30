@@ -76,6 +76,11 @@ class Preprocessor {
     this.categories = this.categorical.map((c) => Array.from(new Set(rows.map((r) => this.cat(r, c)))).sort());
   }
 
+  /** Source feature of each encoded column (one-hot columns map back to their category field). */
+  get columnSources(): string[] {
+    return [...this.numeric, ...this.categorical.flatMap((c, k) => this.categories[k].map(() => c))];
+  }
+
   get width(): number {
     return this.numeric.length + this.categories.reduce((s, c) => s + c.length, 0);
   }
@@ -136,6 +141,7 @@ function growTree(
   y: Uint8Array,
   weight: Float64Array, // bootstrap count x class weight; 0 = out of bag
   rand: () => number,
+  importance: Float64Array, // receives this tree's weighted Gini decrease per column
 ): Tree {
   const feature: number[] = [];
   const threshold: number[] = [];
@@ -212,6 +218,7 @@ function growTree(
       }
     }
     if (bestF < 0) continue;
+    importance[bestF] += total - (w0 * w0 + w1 * w1) / total - bestScore;
     const li: number[] = [];
     const ri: number[] = [];
     for (const i of idx) (bins[i * p + bestF] <= bestB ? li : ri).push(i);
@@ -246,6 +253,8 @@ export class RiskModel {
   private p: number;
   private shift = 0;
   readonly trainSize: number;
+  /** Normalized impurity-based importance per source feature, summing to 1. */
+  readonly importance: Record<string, number> = {};
 
   constructor(train: ModelRow[], numeric: string[], categorical: string[], labelKey = "attrition_flag") {
     this.prep = new Preprocessor(numeric, categorical);
@@ -271,6 +280,8 @@ export class RiskModel {
     this.unseen = new Uint8Array(n * N_TREES).fill(1);
     const counts = new Float64Array(n);
     const weight = new Float64Array(n);
+    const columnImportance = new Float64Array(p);
+    const treeImportance = new Float64Array(p);
     for (let t = 0; t < N_TREES; t++) {
       counts.fill(0);
       for (let k = 0; k < n; k++) counts[Math.floor(rand() * n)] += 1;
@@ -278,8 +289,16 @@ export class RiskModel {
         weight[i] = counts[i] * classWeight[y[i]];
         if (counts[i] > 0) this.unseen[i * N_TREES + t] = 0;
       }
-      this.trees.push(growTree(bins, edges, p, y, weight, rand));
+      treeImportance.fill(0);
+      this.trees.push(growTree(bins, edges, p, y, weight, rand, treeImportance));
+      // As in scikit-learn: normalize each tree, average over trees, normalize again
+      const sum = treeImportance.reduce((a, v) => a + v, 0);
+      if (sum > 0) for (let f = 0; f < p; f++) columnImportance[f] += treeImportance[f] / sum;
     }
+    const total = columnImportance.reduce((a, v) => a + v, 0);
+    this.prep.columnSources.forEach((src, f) => {
+      this.importance[src] = (this.importance[src] ?? 0) + (total > 0 ? columnImportance[f] / total : 0);
+    });
 
     const raw = this.raw(x, n, Array.from({ length: n }, (_, i) => i));
     this.shift = RiskModel.solveShift(raw, n ? pos / n : 0);

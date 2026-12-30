@@ -2,149 +2,144 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Loader2 } from "lucide-react";
-import {
-  buildDataset,
-  demoPopulation,
-  isPiiColumn,
-  safeIngest,
-  safeProcess,
-  type Dataset,
-  type Field,
-  type IngestInfo,
-  type Overrides,
-  type RawTable,
-} from "@/lib/retentionEngine";
-import { LABEL_FIELDS, MAPPING_FIELDS } from "@/lib/rulebook";
+import type { DatasetView, DimensionId, Field } from "@/lib/retentionEngine";
+import type { WorkerRequest, WorkerResponse } from "@/workers/analytics.worker";
 import Header from "./Header";
-import HrbpView from "./HrbpView";
+import HrbpView, { type Simulate } from "./HrbpView";
 import ManagerView from "./ManagerView";
 import Sidebar, { type UploadSource, type View } from "./Sidebar";
 import { PrivacyMask } from "./ui";
 
-const SCORE_ERROR = "This mapping could not be scored. Change it in the sidebar and try again.";
-
-/** Lets the browser paint the loading state before heavy work starts. */
-const nextFrame = () => new Promise((r) => setTimeout(r, 30));
-
-function score(table: RawTable, info: IngestInfo, overrides: Overrides, id: string): { data?: Dataset; error?: string } {
-  const { result, error } = safeProcess(table, info, overrides);
-  if (!result) return { error: error ?? SCORE_ERROR };
-  try {
-    return { data: buildDataset(result, id) };
-  } catch {
-    return { error: SCORE_ERROR };
-  }
-}
+// Distributes WorkerRequest over the union so each request keeps its own fields.
+type Request = WorkerRequest extends infer R ? (R extends { ticket: number } ? Omit<R, "ticket"> : never) : never;
 
 export default function OrbitApp() {
   const [view, setView] = useState<View>("hrbp");
-  const [demo, setDemo] = useState<Dataset | null>(null);
-  const [upload, setUpload] = useState<Dataset | null>(null);
+  const [demo, setDemo] = useState<DatasetView | null>(null);
+  const [upload, setUpload] = useState<DatasetView | null>(null);
   const [source, setSource] = useState<UploadSource | null>(null);
+  const [dimension, setDimension] = useState<DimensionId | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>("Preparing the demo…");
-  // The parsed file lives only in this tab's memory and is dropped when the file is removed.
-  const raw = useRef<{ table: RawTable; info: IngestInfo } | null>(null);
-  const run = useRef(0);
+
+  // All parsing, feature engineering and model training happen in this worker.
+  // The page receives cohort-level results only; employee rows never reach the UI thread.
+  const worker = useRef<Worker | null>(null);
+  const ticket = useRef(0);
+  const reqId = useRef(0);
+  const pending = useRef(new Map<number, (risk: number | null) => void>());
+
+  const post = useCallback((req: Request) => {
+    const t = ++ticket.current;
+    worker.current?.postMessage({ ...req, ticket: t } as WorkerRequest);
+    return t;
+  }, []);
 
   useEffect(() => {
-    let live = true;
-    (async () => {
-      await nextFrame();
-      const d = buildDataset(demoPopulation(), "demo");
-      if (live) {
-        setDemo(d);
+    const w = new Worker(new URL("../workers/analytics.worker.ts", import.meta.url), { type: "module" });
+    worker.current = w;
+    const waiting = pending.current;
+    w.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      const msg = event.data;
+      if (msg.type === "simulated") {
+        waiting.get(msg.reqId)?.(msg.risk);
+        waiting.delete(msg.reqId);
+        return;
+      }
+      if (msg.ticket !== ticket.current) return; // a newer request has replaced this one
+      if (msg.type === "progress") setBusy(msg.message);
+      else if (msg.type === "source") setSource({ ...msg.source, chosen: {} });
+      else if (msg.type === "error") {
+        setError(msg.message);
+        setBusy(null);
+      } else if (msg.type === "ready") {
+        if (msg.view.demo) setDemo(msg.view);
+        else setUpload(msg.view);
+        setDimension(msg.view.defaultDimension);
+        setError(null);
         setBusy(null);
       }
-    })();
+    };
+    w.onerror = () => {
+      setError("The analytics engine stopped unexpectedly. Reload the page to try again.");
+      setBusy(null);
+    };
+    ticket.current++;
+    w.postMessage({ type: "demo", ticket: ticket.current } satisfies WorkerRequest);
     return () => {
-      live = false;
+      w.terminate();
+      worker.current = null;
+      waiting.clear();
     };
   }, []);
 
-  const onFile = useCallback(async (file: File) => {
-    const ticket = ++run.current;
-    setBusy("Reading your file…");
-    setError(null);
-    const buffer = await file.arrayBuffer();
-    await nextFrame();
-    const ingested = safeIngest(buffer);
-    if (ticket !== run.current) return;
-    if ("error" in ingested) {
-      raw.current = null;
+  const onFile = useCallback(
+    async (file: File) => {
+      setBusy("Reading your file…");
+      setError(null);
       setSource(null);
       setUpload(null);
-      setError(ingested.error);
-      setBusy(null);
-      return;
-    }
-    const first = safeProcess(ingested.table, ingested.info, {});
-    if (!first.result) {
-      raw.current = null;
-      setSource(null);
-      setUpload(null);
-      setError(first.error);
-      setBusy(null);
-      return;
-    }
-    const columns = ingested.table.columns;
-    const pii = new Set(columns.filter((c) => isPiiColumn(ingested.table, c)));
-    // An identifier column must not become a team label, even when auto-matched
-    const forced: Overrides = {};
-    for (const f of LABEL_FIELDS) {
-      const m = first.result.mapping[f];
-      if (m && pii.has(m)) forced[f] = null;
-    }
-    const auto: UploadSource["auto"] = {};
-    for (const f of Object.keys(MAPPING_FIELDS) as Field[]) auto[f] = f in forced ? null : first.result.mapping[f];
-    const id = `${file.name}:${file.size}:${file.lastModified}:${ticket}`;
-    const next: UploadSource = { id, fileName: file.name, columns, pii, auto, forced, chosen: {} };
-
-    setBusy("Scoring teams…");
-    await nextFrame();
-    const { data, error: err } = score(ingested.table, ingested.info, forced, id);
-    if (ticket !== run.current) return;
-    raw.current = ingested;
-    setSource(next);
-    setUpload(data ?? null);
-    setError(err ?? null);
-    setBusy(null);
-  }, []);
+      const buffer = await file.arrayBuffer();
+      const t = ++ticket.current;
+      // The buffer is transferred, not copied: this tab keeps no second copy of the file
+      worker.current?.postMessage({ type: "file", ticket: t, buffer, fileName: file.name } satisfies WorkerRequest, [buffer]);
+    },
+    [],
+  );
 
   const onMap = useCallback(
-    async (field: Field, column: string | null) => {
-      if (!source || !raw.current) return;
+    (field: Field, column: string | null) => {
+      if (!source) return;
       const chosen = { ...source.chosen };
       if (column === (source.auto[field] ?? null)) delete chosen[field];
       else chosen[field] = column;
-      const next = { ...source, chosen };
-      setSource(next);
-      const ticket = ++run.current;
+      setSource({ ...source, chosen });
       setBusy("Scoring teams…");
-      await nextFrame();
-      const { data, error: err } = score(raw.current.table, raw.current.info, { ...next.forced, ...chosen }, `${next.id}:${ticket}`);
-      if (ticket !== run.current) return;
-      setUpload(data ?? null);
-      setError(err ?? null);
-      setBusy(null);
+      post({ type: "remap", overrides: { ...source.forced, ...chosen } });
     },
-    [source],
+    [source, post],
   );
 
   const onClear = useCallback(() => {
-    run.current++;
-    raw.current = null; // forget the file as soon as it is removed
+    post({ type: "clear" });
     setSource(null);
     setUpload(null);
     setError(null);
     setBusy(null);
-  }, []);
+    setDimension(demo?.defaultDimension ?? null);
+  }, [post, demo]);
 
   const data = source ? upload : demo;
 
+  const simulate: Simulate = useCallback(
+    (dim, cohort, raisePct, promoPct, otPct) =>
+      new Promise((resolve) => {
+        if (!worker.current || !data) return resolve(null);
+        const id = ++reqId.current;
+        pending.current.set(id, resolve);
+        worker.current.postMessage({
+          type: "simulate", ticket: ticket.current, reqId: id, dataId: data.id, dimension: dim, cohort,
+          raisePct, promoPct, otPct,
+        } satisfies WorkerRequest);
+      }),
+    [data],
+  );
+
+  const dim = data ? data.dimensions.find((d) => d.id === dimension) ?? data.dimensions[0] : undefined;
+
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 lg:flex-row">
-      <Sidebar view={view} onView={setView} source={source} data={data} busy={Boolean(busy)} onFile={onFile} onClear={onClear} onMap={onMap} />
+      <Sidebar
+        view={view}
+        onView={setView}
+        source={source}
+        data={data}
+        suppressed={dim?.suppressed ?? false}
+        busy={Boolean(busy)}
+        onFile={onFile}
+        onClear={onClear}
+        onMap={onMap}
+      />
       <main className="min-w-0 flex-1 px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
         <div className="mx-auto max-w-[1320px] space-y-5">
           <Header />
@@ -161,12 +156,12 @@ export default function OrbitApp() {
             </div>
           ) : null}
           {!error && data ? (
-            data.teams.length === 0 ? (
+            !dim || dim.teams.length === 0 ? (
               <PrivacyMask />
             ) : view === "hrbp" ? (
-              <HrbpView key={data.id} data={data} />
+              <HrbpView key={data.id} data={data} dimension={dim} onDimension={setDimension} simulate={simulate} />
             ) : (
-              <ManagerView key={data.id} data={data} />
+              <ManagerView key={`${data.id}:${dim.id}`} dimension={dim} />
             )
           ) : null}
         </div>

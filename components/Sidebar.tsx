@@ -2,20 +2,15 @@
 
 import { useRef, useState } from "react";
 import { ChevronDown, FileSpreadsheet, Lock, Upload, UserRound, Users, X } from "lucide-react";
-import type { Dataset, Field, Mapping, Overrides } from "@/lib/retentionEngine";
+import type { DatasetView, Field, Mapping, Overrides } from "@/lib/retentionEngine";
+import type { SourceMeta } from "@/workers/analytics.worker";
 import { LABEL_FIELDS, MAPPING_FIELDS } from "@/lib/rulebook";
 import { OrbitMark } from "./Header";
 import { Pill } from "./ui";
 
 export type View = "hrbp" | "manager";
 
-export interface UploadSource {
-  id: string;
-  fileName: string;
-  columns: string[];
-  pii: Set<string>;
-  auto: Partial<Record<Field, string | null>>;
-  forced: Overrides;
+export interface UploadSource extends SourceMeta {
   chosen: Overrides;
 }
 
@@ -29,14 +24,15 @@ interface Props {
   view: View;
   onView: (v: View) => void;
   source: UploadSource | null;
-  data: Dataset | null;
+  data: DatasetView | null;
+  suppressed: boolean; // whether the current grouping withholds a small rollup
   busy: boolean;
   onFile: (file: File) => void;
   onClear: () => void;
   onMap: (field: Field, column: string | null) => void;
 }
 
-export default function Sidebar({ view, onView, source, data, busy, onFile, onClear, onMap }: Props) {
+export default function Sidebar({ view, onView, source, data, suppressed, busy, onFile, onClear, onMap }: Props) {
   const input = useRef<HTMLInputElement>(null);
   const [drag, setDrag] = useState(false);
   const [open, setOpen] = useState(false);
@@ -163,7 +159,7 @@ export default function Sidebar({ view, onView, source, data, busy, onFile, onCl
         </div>
       ) : null}
 
-      {hrbp && data ? <HealthBox data={data} /> : null}
+      {hrbp && data ? <HealthBox data={data} suppressed={suppressed} /> : null}
       </div>
     </aside>
   );
@@ -177,7 +173,7 @@ function MappingControls({ source, actual, busy, onMap }: {
       <p className="text-xs text-slate-500">Matched automatically. Change any that look wrong.</p>
       {(Object.entries(MAPPING_FIELDS) as [Field, string][]).map(([field, label]) => {
         const isLabel = (LABEL_FIELDS as readonly string[]).includes(field);
-        const options = source.columns.filter((c) => !isLabel || !source.pii.has(c));
+        const options = source.columns.filter((c) => !isLabel || !source.pii.includes(c));
         const current = wantedColumn(source, field);
         const value = current && options.includes(current) ? current : NONE;
         const conflict = actual && current && actual[field] !== current;
@@ -209,18 +205,18 @@ function MappingControls({ source, actual, busy, onMap }: {
         );
       })}
       <p className="text-xs text-slate-500">
-        Columns holding names, contact details or IDs cannot be used as Department, Location or Role.
+        Columns holding names, contact details or IDs cannot be used as Team, Department, Location or Role.
       </p>
     </>
   );
 }
 
-function HealthBox({ data }: { data: Dataset }) {
+function HealthBox({ data, suppressed }: { data: DatasetView; suppressed: boolean }) {
   const n = data.report.rows;
   // With a team withheld, an exact row count minus the headcount would give its size away
-  const rows = !data.suppressed ? n.toLocaleString("en-IN") : n >= 50 ? `${(Math.floor(n / 50) * 50).toLocaleString("en-IN")}+` : "Under 50";
+  const rows = !suppressed ? n.toLocaleString("en-IN") : n >= 50 ? `${(Math.floor(n / 50) * 50).toLocaleString("en-IN")}+` : "Under 50";
   const items = [...data.warnings];
-  if (data.suppressed) items.push("Teams under 5 people are withheld and left out of every total."); // no count on purpose
+  if (suppressed) items.push("Teams under 5 people are withheld and left out of every total."); // no count on purpose
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-sm leading-relaxed text-slate-600">
       <b className="text-slate-900">Data Health &amp; Privacy Audit</b>

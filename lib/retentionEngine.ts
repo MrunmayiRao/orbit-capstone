@@ -14,7 +14,6 @@ import {
   DRIVERS,
   DRIVER_ORDER,
   EXIT_REASON_PATTERNS,
-  LABEL_FIELDS,
   LAKH,
   MIN_COHORT,
   OTHER,
@@ -39,6 +38,7 @@ export const FIELDS = [
   "join_date",
   "overtime",
   "promotion",
+  "team",
 ] as const;
 export type Field = (typeof FIELDS)[number];
 export type Mapping = Record<Field, string | null>;
@@ -63,10 +63,10 @@ const SYNONYMS: Record<Field, string[]> = {
   department: ["department", "department name", "dept", "dept name", "sub department", "business unit",
     "practice", "vertical", "org unit", "organization unit", "organisation unit", "function", "division"],
   location: ["location", "work location", "base location", "office location", "work city", "city", "hub",
-    "work site", "office", "branch", "site", "center", "centre", "region"],
+    "work site", "office", "site", "center", "centre", "region"],
   manager: ["manager id", "reporting manager id", "manager employee id", "reporting manager employee code",
     "manager", "manager name", "reporting manager", "line manager", "supervisor", "reporting to",
-    "reports to", "reporting officer", "l1 manager"],
+    "reports to", "reporting officer", "l1 manager", "team lead", "team leader"],
   tenure_years: ["tenure years", "tenure", "vintage", "service years", "years at company", "years of service",
     "tenure months", "company tenure", "length of service"],
   annual_ctc: ["annual ctc", "ctc", "current ctc", "total ctc", "fixed ctc", "annual salary", "salary",
@@ -90,6 +90,10 @@ const SYNONYMS: Record<Field, string[]> = {
     "avg weekly hours", "weekly hours", "average monthly hours", "avg daily hours"],
   promotion: ["months since last promotion", "months since promotion", "years since last promotion",
     "years since promotion", "last promotion date", "date of last promotion"],
+  // Tier 1 explicit unit: the smallest named group an employee belongs to
+  team: ["team", "team name", "pod", "pod name", "squad", "squad name", "unit", "unit name", "store",
+    "store name", "branch", "branch name", "cost center", "cost centre", "cost center name",
+    "cost centre name"],
 };
 
 // Headers containing these tokens are never matched to the field
@@ -101,6 +105,7 @@ const EXCLUDE: Partial<Record<Field, Set<string>>> = {
   location: new Set(["cost", "manager", "profit"]),
   attrition_flag: new Set(["reason", "date", "marital", "risk"]),
   exit_reason: new Set(["date"]),
+  team: new Set(["lead", "leader", "manager", "head", "size", "count", "member", "members"]),
   role: new Set(["manager", "education", "satisfaction", "risk", "stress", "engagement", "performance", "pay",
     "salary", "ctc"]),
 };
@@ -593,7 +598,8 @@ export interface EmployeeRow {
   department: string;
   location: string;
   role: string | null;
-  team_name: string;
+  team: string | null; // Tier 1 explicit unit (team, pod, squad, store, cost centre)
+  manager_group: string | null; // Tier 2: pseudonym such as "Manager Group 004"; never a name or ID
   tenure_years: number;
   annual_ctc: number;
   ctc_peer_ratio: number;
@@ -610,9 +616,8 @@ export interface ProcessReport extends IngestInfo {
   mapping_source: Partial<Record<Field, MappingSource>>;
   as_of: string;
   duplicates_removed: number;
-  team_basis: string;
   exits: number;
-  needs_baseline: boolean;
+  actives: number;
   rows: number;
 }
 
@@ -647,7 +652,7 @@ export function processTable(raw: RawTable, info: IngestInfo, overrides: Overrid
 
   const ids = cleanText(col("emp_id")).map((v) => (v === null ? null : v.toUpperCase().replace(/\.0$/, "")));
   const text: Partial<Record<Field, Cell[]>> = {};
-  for (const f of ["department", "location", "manager", "role", "exit_reason"] as Field[]) {
+  for (const f of ["department", "location", "manager", "role", "team", "exit_reason"] as Field[]) {
     text[f] = cleanText(col(f), f === "exit_reason").map((v) => (v === null ? null : v.replace(/\s+/g, " ")));
   }
   const labels: Record<"department" | "location", string[]> = { department: [], location: [] };
@@ -731,35 +736,11 @@ export function processTable(raw: RawTable, info: IngestInfo, overrides: Overrid
   const kept = Array.from({ length: n }, (_, i) => i).filter((i) => !dup[i]);
   const duplicatesRemoved = n - kept.length;
 
-  // Team names: a field is usable when at least half of its values are present
-  const usableShare = (vals: Cell[]) =>
-    kept.length ? kept.filter((i) => vals[i] !== null && vals[i] !== "Unknown").length / kept.length >= 0.5 : false;
-  const team: string[] = Array(n).fill("All Employees");
-  let teamBasis = "none";
-  if (usableShare(labels.department)) {
-    if (usableShare(labels.location)) {
-      for (const i of kept) team[i] = `${labels.department[i]} - ${labels.location[i]}`;
-      teamBasis = "department+location";
-    } else {
-      for (const i of kept) team[i] = labels.department[i];
-      teamBasis = "department";
-    }
-  } else if (usableShare(labels.location)) {
-    for (const i of kept) team[i] = labels.location[i];
-    teamBasis = "location";
-  } else if (usableShare(text.manager!)) {
-    // never expose manager names or IDs
-    const uniq = [...new Set(kept.map((i) => text.manager![i]).filter((v): v is string => v !== null))].sort();
-    const code = new Map(uniq.map((m, k) => [m, k]));
-    for (const i of kept) {
-      const m = text.manager![i];
-      team[i] = m === null ? "Unassigned" : `Manager Group ${String(code.get(m)! + 1).padStart(3, "0")}`;
-    }
-    teamBasis = "manager";
-  } else if (usableShare(text.role!)) {
-    for (const i of kept) team[i] = text.role![i] ?? "Unassigned";
-    teamBasis = "role";
-  }
+  // Tier 2 cohorts: managers become pseudonymous groups. Names and IDs never leave this function,
+  // and groups are numbered by a hash of the name, so the numbering does not follow alphabetical order.
+  const managers = [...new Set(kept.map((i) => text.manager![i]).filter((v): v is string => v !== null))]
+    .sort((a, b) => crc32(`mgr:${a}`) - crc32(`mgr:${b}`) || (a < b ? -1 : 1));
+  const managerCode = new Map(managers.map((m, k) => [m, `Manager Group ${String(k + 1).padStart(3, "0")}`]));
 
   // CTC vs role median, then department, then company (groups need 5+ salaries)
   const peer: number[] = Array(n).fill(NaN);
@@ -786,7 +767,6 @@ export function processTable(raw: RawTable, info: IngestInfo, overrides: Overrid
   });
 
   const exits = kept.reduce((s, i) => s + (flag[i] ?? 0), 0);
-  const needsBaseline = exits < 10 || kept.length - exits < 10;
   const mgrRate: number[] = Array(n).fill(BASELINE_ATTRITION); // neutral, not a false 0
   if (exits) {
     // Out-of-fold encoding: a row's own label never enters its feature
@@ -840,13 +820,14 @@ export function processTable(raw: RawTable, info: IngestInfo, overrides: Overrid
     return Boolean(m) && POST_EXIT.test(norm(m));
   };
   const modelNumeric = BASELINE_FEATURES.filter((f) => !postExit(f));
-  const modelCategorical = LABEL_FIELDS.filter((f) => !postExit(f)) as string[];
+  const modelCategorical = ["department", "location", "role"].filter((f) => !postExit(f));
 
   const rows: EmployeeRow[] = kept.map((i, k) => ({
     department: labels.department[i],
     location: labels.location[i],
     role: text.role![i],
-    team_name: team[i],
+    team: text.team![i],
+    manager_group: text.manager![i] === null ? null : managerCode.get(text.manager![i] as string)!,
     tenure_years: tenure[i],
     annual_ctc: ctc[i],
     ctc_peer_ratio: peerRatio[k],
@@ -867,9 +848,8 @@ export function processTable(raw: RawTable, info: IngestInfo, overrides: Overrid
       mapping_source: mappingSource,
       as_of: new Date(asOf).toISOString().slice(0, 10),
       duplicates_removed: duplicatesRemoved,
-      team_basis: teamBasis,
       exits,
-      needs_baseline: needsBaseline,
+      actives: kept.length - exits,
       rows: kept.length,
     },
     modelNumeric,
@@ -915,7 +895,7 @@ function choice<T>(rand: () => number, items: T[], p?: number[]): T {
 const clip = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
 
 /** Synthetic employees built by the same pipeline. Effects are assumed, not learned from real data. */
-export function generateSyntheticBaseline(n = 1000, seed = 42): EmployeeRow[] {
+export function generateSyntheticBaseline(n = 1000, seed = 42, withTeam = false): ProcessResult {
   const rand = mulberry32(seed);
   const nMgr = Math.max(Math.floor(n / 20), 2);
   const mgrEffects = Array.from({ length: nMgr }, () => normal(rand, 0, 0.8));
@@ -956,50 +936,16 @@ export function generateSyntheticBaseline(n = 1000, seed = 42): EmployeeRow[] {
     overtime.map(String),
     lag.map(String),
   ];
+  if (withTeam) {
+    // department, hub and level make teams of about 20, so the demo shows every tier and the rollup
+    columns.push("Team");
+    data.push(dept.map((d, i) => `${d} - ${loc[i]} · ${role[i]}s`));
+  }
   const info: IngestInfo = { sheet: null, header_row: 0, repeated_headers_removed: 0, summary_rows_removed: 0 };
-  return processTable({ columns, data, nRows: n }, info).rows;
+  return processTable({ columns, data, nRows: n }, info);
 }
 
-// ================================================================ cohort analytics (app.py)
-export interface ActiveRow extends EmployeeRow {
-  cohort: string;
-  promotion_signal: number;
-  p: number; // calibrated probability: used only inside cohort means, never rendered
-  pos: number; // position in the model's training rows (for out-of-bag scoring)
-}
-
-export interface FrameRow extends EmployeeRow {
-  cohort: string;
-  exit_tag: DriverKey | null;
-}
-
-export interface TeamRow {
-  team: string;
-  headcount: number;
-  risk: number;
-  rag: Rag;
-  driver: string;
-  avg_ctc: number;
-}
-
-export interface Dataset {
-  id: string;
-  frame: FrameRow[];
-  active: ActiveRow[];
-  model: RiskModel;
-  own: boolean;
-  demo: boolean;
-  useBaseline: boolean;
-  missing: Set<DriverKey>;
-  mapping: Mapping | null;
-  report: { rows: number; duplicates_removed: number; as_of: string };
-  warnings: string[];
-  hasCtc: boolean;
-  suppressed: boolean;
-  noPromotion: boolean;
-  teams: TeamRow[];
-}
-
+// ================================================================ formatting (Rulebook Section 2.1)
 /** Section 2.1: RED > 20.0, AMBER 10.0 to 20.0 inclusive, GREEN < 10.0. */
 export function ragOf(riskPct: number): Rag {
   const risk = Math.round(riskPct * 1e9) / 1e9; // removes floating-point dust, not real differences
@@ -1026,6 +972,13 @@ export function fmtLakhs(rupees: number): string {
   return `${lakhs < 0 ? "-" : ""}₹${whole}.${dec} Lakhs`;
 }
 
+/** Signed percentage points, e.g. "+6.4%" or "−1.2%". */
+export function fmtDelta(pts: number): string {
+  const r = Math.round(pts * 10) / 10;
+  if (r === 0) return "±0.0%";
+  return `${r > 0 ? "+" : "−"}${Math.abs(r).toFixed(1)}%`;
+}
+
 export function tagExitReason(text: string | null): DriverKey | null {
   if (text === null) return null;
   const t = norm(text);
@@ -1042,131 +995,405 @@ function safeWarnings(warnings: string[]): string[] {
   );
 }
 
-let baselineCache: { model: RiskModel; medians: Record<FeatureKey, number> } | null = null;
+// ================================================================ transparent dual-mode scoring
+// Mode A (historical exit learning): >= 20 recorded exits and at least one active employee.
+//   A Random Forest learns from the file's own exits; feature weights are reported.
+// Mode B (transparent HR risk scorecard): active-only snapshots or < 20 exits.
+//   Every employee starts at an 8% baseline; each rulebook signal adds a fixed penalty.
 
-/** Synthetic data only, so it is safe to share between datasets. */
-export function baseline() {
-  if (!baselineCache) {
-    const base = generateSyntheticBaseline() as unknown as ModelRow[];
-    const medians = Object.fromEntries(
-      BASELINE_FEATURES.map((f) => [f, median(base.map((r) => r[f] as number))]),
-    ) as Record<FeatureKey, number>;
-    baselineCache = { model: new RiskModel(base, BASELINE_FEATURES, []), medians };
+export type ScoringMode = "A" | "B";
+
+export const SCORECARD = { baseline: 0.08, floor: 0.04, cap: 0.38, minExitsForModel: 20 } as const;
+
+interface SignalSpec {
+  label: string;
+  feature: FeatureKey;
+  penalty: number; // Mode B penalty, as a probability
+  flagged: (value: number, companyMedian: number) => boolean;
+  rule: string; // Mode B rule in words
+  meets: string; // "... of the team <meets>"
+  metric: string; // name of the measured value in comparisons
+  missingReason: string;
+}
+
+/** The five rulebook signals, in Mode B scorecard order. */
+export const SIGNALS: Record<DriverKey, SignalSpec> = {
+  compensation: {
+    label: "Pay vs peers",
+    feature: "ctc_peer_ratio",
+    penalty: 0.07,
+    flagged: (v) => v < 0.9,
+    rule: "Pay under 90% of the role's peer median",
+    meets: "are paid under 90% of their role's peer median",
+    metric: "Pay vs peers",
+    missingReason: "No usable pay column is mapped.",
+  },
+  growth: {
+    label: "Time since promotion",
+    feature: "months_since_promotion_proxy",
+    penalty: 0.06,
+    flagged: (v) => v > 24,
+    rule: "More than 24 months since the last promotion",
+    meets: "have gone more than 24 months without a promotion",
+    metric: "Time since promotion",
+    missingReason: "No last-promotion column is mapped.",
+  },
+  overtime: {
+    label: "Overtime load",
+    feature: "overtime_load_proxy",
+    penalty: 0.06,
+    flagged: (v, m) => v > m,
+    rule: "Overtime above the company median",
+    meets: "work more overtime than the company median",
+    metric: "Overtime load",
+    missingReason: "No overtime column is mapped.",
+  },
+  early_tenure: {
+    label: "Early tenure",
+    feature: "tenure_years",
+    penalty: 0.05,
+    flagged: (v) => v < 0.5,
+    rule: "Tenure under 6 months",
+    meets: "are in their first 6 months",
+    metric: "Tenure",
+    missingReason: "No tenure or joining-date column is mapped.",
+  },
+  manager: {
+    label: "Manager attrition history",
+    feature: "manager_attrition_rate",
+    penalty: 0.05,
+    flagged: (v, m) => v > m,
+    rule: "Reporting line with above-median past attrition",
+    meets: "report into a line with above-median past attrition",
+    metric: "Past attrition under reporting lines",
+    missingReason: "No manager column is mapped.",
+  },
+};
+export const SIGNAL_ORDER: DriverKey[] = ["compensation", "growth", "overtime", "early_tenure", "manager"];
+
+const FEATURE_LABELS: Record<string, string> = {
+  tenure_years: "Tenure",
+  ctc_peer_ratio: "Pay vs peers",
+  manager_attrition_rate: "Manager attrition history",
+  overtime_load_proxy: "Overtime load",
+  months_since_promotion_proxy: "Time since promotion",
+  department: "Department",
+  location: "Location",
+  role: "Role",
+};
+
+export interface FrameRow extends EmployeeRow {
+  exit_tag: DriverKey | null;
+}
+
+export interface ActiveRow extends EmployeeRow {
+  promotion_signal: number; // engine promotion signal (tenure-based when no promotion column)
+  p: number; // risk probability: used only inside cohort means, never rendered
+  contrib: Record<DriverKey, number>; // this row's risk change from each signal, as a probability
+  pos: number; // position in the model's training rows (for out-of-bag scoring)
+}
+
+export interface FeatureWeight {
+  feature: string;
+  label: string;
+  pct: number; // share of the model's learned importance, in percent (all weights sum to 100)
+}
+
+/** Worker-side scored dataset. Holds row-level data, so it never leaves the analytics worker. */
+export interface ScoredData {
+  id: string;
+  demo: boolean;
+  mode: ScoringMode;
+  frame: FrameRow[];
+  active: ActiveRow[];
+  model: RiskModel | null;
+  medians: Record<FeatureKey, number>; // company medians over active employees
+  available: Record<DriverKey, boolean>; // whether the signal can move a score
+  missing: Set<DriverKey>; // drivers with no source column at all
+  mapping: Mapping;
+  report: ProcessReport;
+  warnings: string[];
+  hasCtc: boolean;
+  noPromotion: boolean;
+  importances: FeatureWeight[] | null;
+}
+
+function scorecard(row: Pick<EmployeeRow, FeatureKey>, available: Record<DriverKey, boolean>,
+  medians: Record<FeatureKey, number>): { p: number; contrib: Record<DriverKey, number> } {
+  const contrib = {} as Record<DriverKey, number>;
+  let total = SCORECARD.baseline;
+  for (const d of SIGNAL_ORDER) {
+    const s = SIGNALS[d];
+    const v = row[s.feature];
+    const hit = available[d] && isNum(v) && s.flagged(v, medians[s.feature]);
+    contrib[d] = hit ? s.penalty : 0;
+    total += contrib[d];
   }
-  return baselineCache;
+  return { p: clip(total, SCORECARD.floor, SCORECARD.cap), contrib };
 }
 
-/** 1,000 synthetic employees split by department, hub and level, so the sandbox shows every tier. */
-export function demoPopulation(): EmployeeRow[] {
-  return generateSyntheticBaseline(1000, DEMO_SEED).map((r) => ({
-    ...r,
-    team_name: `${r.team_name} · ${r.role}s`,
-    exit_month: null,
-    exit_reason: null,
-  }));
-}
-
-/** Score active employees, then keep only what cohort views need (Section 1.1). */
-export function buildDataset(source: ProcessResult | EmployeeRow[], id: string): Dataset {
-  const demo = Array.isArray(source);
-  const rows = demo ? source : source.rows;
-  const mapping = demo ? null : source.mapping;
-  const report = demo
-    ? { rows: rows.length, duplicates_removed: 0, as_of: new Date().toISOString().slice(0, 10), warnings: [] as string[], needs_baseline: true }
-    : source.report;
-  const missing = new Set<DriverKey>(
-    demo ? [] : DRIVER_ORDER.filter((d) => !DRIVERS[d].source.some((s) => mapping![s as Field])),
-  );
+/** Score every active employee once. Cohort views are cheap aggregations on top of this. */
+export function scoreDataset(result: ProcessResult, id: string, demo = false): ScoredData {
+  const { mapping, report } = result;
+  const missing = new Set<DriverKey>(DRIVER_ORDER.filter((d) => !DRIVERS[d].source.some((s) => mapping[s as Field])));
   const warnings = safeWarnings(report.warnings);
-  const frame: FrameRow[] = rows.map((r) => ({
+  const frame: FrameRow[] = result.rows.map((r) => ({
     ...r,
     attrition_flag: r.attrition_flag ?? 0,
     exit_tag: tagExitReason(r.exit_reason),
-    cohort: r.team_name,
   }));
-  const useBaseline = demo || report.needs_baseline;
-
-  // A signal the file does not contain must not move the score. Left alone, the engine's
-  // placeholders would (0 overtime reads as "very rested"), so hold it at a typical level.
-  const base = useBaseline ? baseline() : null;
-  const scoring: (EmployeeRow & { attrition_flag: number })[] = frame.map((r) => ({ ...r, attrition_flag: r.attrition_flag as number }));
-  for (const d of missing) {
-    const f = DRIVERS[d].feature;
-    for (const r of scoring) r[f] = base ? base.medians[f] : 0;
-  }
-  const noPromotion = !demo && !mapping!.promotion;
-  if (base && noPromotion) {
-    // whole tenure is not time without a promotion
-    const typical = base.medians.months_since_promotion_proxy;
-    for (const r of scoring) {
-      const m = r.tenure_years * 12;
-      r.months_since_promotion_proxy = isNum(m) ? Math.min(m, typical) : typical;
-    }
-  }
-
-  let model: RiskModel;
-  let own: boolean;
-  if (base) {
-    model = base.model;
-    own = false;
-    const absent = [
-      ["overtime", missing.has("overtime")],
-      ["promotion", noPromotion],
-    ].filter(([, gone]) => gone).map(([nm]) => nm);
-    if (absent.length) warnings.push(`Risk is scored at a typical ${absent.join(" and ")} level, as the file has no such data.`);
-  } else {
-    const r = source as ProcessResult;
-    model = new RiskModel(scoring as unknown as ModelRow[], r.modelNumeric, r.modelCategorical);
-    own = true;
-  }
-
-  const activeIdx = scoring.map((r, i) => i).filter((i) => scoring[i].attrition_flag === 0);
-  const probs = model.score(activeIdx.map((i) => scoring[i]) as unknown as ModelRow[], own ? activeIdx : null);
-  let active: ActiveRow[] = activeIdx.map((i, k) => ({
-    ...scoring[i],
-    cohort: scoring[i].team_name,
-    // Drivers use the engine's promotion signal (tenure-based when unmapped, and labelled so)
-    promotion_signal: frame[i].months_since_promotion_proxy,
-    p: probs[k],
-    pos: i,
-  }));
+  const noPromotion = !mapping.promotion;
   const ctcValues = frame.map((r) => r.annual_ctc).filter(isNum);
   const hasCtc = ctcValues.length > 0;
   if (hasCtc && median(ctcValues) < 1000) {
     warnings.push("Pay values look too small to be rupees. If they are in lakhs, add 'LPA' to the column header and upload again.");
   }
+  const available = {} as Record<DriverKey, boolean>;
+  for (const d of SIGNAL_ORDER) available[d] = !missing.has(d);
+  if (noPromotion) available.growth = false; // whole tenure is not time without a promotion
+  if (!hasCtc) available.compensation = false;
+  if (report.exits === 0) available.manager = false; // no exit history to learn manager attrition from
 
-  // Section 1.2: teams under 5 roll up; a rollup still under 5 is suppressed everywhere
-  const sizes = new Map<string, number>();
-  for (const r of active) sizes.set(r.team_name, (sizes.get(r.team_name) ?? 0) + 1);
-  const small = new Set([...sizes].filter(([, s]) => s < MIN_COHORT).map(([t]) => t));
-  for (const r of active) if (small.has(r.team_name)) r.cohort = OTHER;
-  for (const r of frame) if (small.has(r.team_name)) r.cohort = OTHER;
-  const suppressed = small.size > 0 && active.filter((r) => r.cohort === OTHER).length < MIN_COHORT;
-  if (suppressed) active = active.filter((r) => r.cohort !== OTHER);
+  const mode: ScoringMode = report.exits >= SCORECARD.minExitsForModel && report.actives >= 1 ? "A" : "B";
 
-  const data: Dataset = {
-    id,
-    frame,
-    active,
-    model,
-    own,
-    demo,
-    useBaseline,
-    missing,
-    mapping,
-    report: { rows: report.rows, duplicates_removed: report.duplicates_removed, as_of: report.as_of },
-    warnings,
-    hasCtc,
-    suppressed,
-    noPromotion,
-    teams: [],
-  };
-  data.teams = teamTable(data);
-  return data;
+  // A signal the file does not contain must not move the score: hold it constant.
+  const scoring = frame.map((r) => ({ ...r }));
+  for (const d of SIGNAL_ORDER) {
+    if (available[d]) continue;
+    const f = SIGNALS[d].feature;
+    for (const r of scoring) r[f] = 0;
+  }
+  const activeIdx = scoring.map((_, i) => i).filter((i) => scoring[i].attrition_flag === 0);
+  const medians = {} as Record<FeatureKey, number>;
+  for (const f of BASELINE_FEATURES) medians[f] = median(activeIdx.map((i) => scoring[i][f]));
+
+  let model: RiskModel | null = null;
+  let importances: FeatureWeight[] | null = null;
+  let active: ActiveRow[];
+  if (mode === "A") {
+    model = new RiskModel(scoring as unknown as ModelRow[], result.modelNumeric, result.modelCategorical);
+    const base = activeIdx.map((i) => scoring[i]);
+    const p = model.score(base as unknown as ModelRow[], activeIdx);
+    const contrib: Record<DriverKey, number[]> = {} as Record<DriverKey, number[]>;
+    for (const d of SIGNAL_ORDER) {
+      if (!available[d]) {
+        contrib[d] = p.map(() => 0);
+        continue;
+      }
+      // Counterfactual: the same people with this one signal at the company median
+      const f = SIGNALS[d].feature;
+      const typical = base.map((r) => ({ ...r, [f]: medians[f] }));
+      const q = model.score(typical as unknown as ModelRow[], activeIdx);
+      contrib[d] = p.map((v, k) => v - q[k]);
+    }
+    active = activeIdx.map((i, k) => ({
+      ...scoring[i],
+      promotion_signal: frame[i].months_since_promotion_proxy,
+      p: p[k],
+      contrib: Object.fromEntries(SIGNAL_ORDER.map((d) => [d, contrib[d][k]])) as Record<DriverKey, number>,
+      pos: i,
+    }));
+    importances = Object.entries(model.importance)
+      .map(([feature, w]) => ({ feature, label: FEATURE_LABELS[feature] ?? feature, pct: w * 100 }))
+      .filter((w) => w.pct > 0)
+      .sort((a, b) => b.pct - a.pct);
+    const off = SIGNAL_ORDER.filter((d) => !available[d]).map((d) => SIGNALS[d].label.toLowerCase());
+    if (off.length) warnings.push(`The model could not use ${off.join(", ")}: the file has no such data.`);
+  } else {
+    active = activeIdx.map((i) => ({
+      ...scoring[i],
+      promotion_signal: frame[i].months_since_promotion_proxy,
+      ...scorecard(scoring[i], available, medians),
+      pos: i,
+    }));
+    warnings.push(
+      report.exits
+        ? `Only ${report.exits} recorded exits (20 are needed to learn from), so risk uses the transparent HR scorecard.`
+        : "No exit history in this file, so risk uses the transparent HR scorecard.",
+    );
+  }
+  return { id, demo, mode, frame, active, model, medians, available, missing, mapping, report, warnings, hasCtc,
+    noPromotion, importances };
 }
 
-export interface DriverRow {
+// ================================================================ 4-tier cohort discovery
+export type DimensionId = "team" | "department" | "manager" | "location_role" | "organization";
+
+export interface DimensionSpec {
+  id: DimensionId;
+  tier: 1 | 2 | 3 | 4;
+  label: string;
+  description: string;
+  labelOf: (r: EmployeeRow) => string;
+}
+
+/** Grouping dimensions the file supports, in tier order. A field must be filled for half the rows. */
+export function detectDimensions(sd: ScoredData): DimensionSpec[] {
+  const rows = sd.frame;
+  const share = (get: (r: EmployeeRow) => string | null) =>
+    rows.length ? rows.filter((r) => { const v = get(r); return v !== null && v !== "Unknown"; }).length / rows.length : 0;
+  const m = sd.mapping;
+  const out: DimensionSpec[] = [];
+  if (m.team && share((r) => r.team) >= 0.5) {
+    out.push({ id: "team", tier: 1, label: "Team / Unit", description: `Explicit unit from “${m.team}”.`,
+      labelOf: (r) => r.team ?? "Unassigned" });
+  }
+  if (m.department && share((r) => r.department) >= 0.5) {
+    out.push({ id: "department", tier: 1, label: "Department", description: `Explicit unit from “${m.department}”.`,
+      labelOf: (r) => r.department });
+  }
+  if (m.manager && share((r) => r.manager_group) >= 0.5) {
+    out.push({ id: "manager", tier: 2, label: "Manager Groups",
+      description: "Reporting lines, shown as numbered groups. Manager names and IDs are never displayed.",
+      labelOf: (r) => r.manager_group ?? "Unassigned" });
+  }
+  const loc = Boolean(m.location) && share((r) => r.location) >= 0.5;
+  const role = Boolean(m.role) && share((r) => r.role) >= 0.5;
+  if (loc && role) {
+    out.push({ id: "location_role", tier: 3, label: "Location × Role", description: "Synthetic proxy: location combined with role.",
+      labelOf: (r) => `${r.location} — ${r.role ?? "Unassigned"}` });
+  } else if (loc || role) {
+    out.push({ id: "location_role", tier: 3, label: loc ? "Location" : "Role",
+      description: `Synthetic proxy from ${loc ? "location" : "role"} alone.`,
+      labelOf: loc ? (r) => r.location : (r) => r.role ?? "Unassigned" });
+  }
+  out.push({ id: "organization", tier: 4, label: "Organization", description: "Everyone in one cohort.",
+    labelOf: () => ORG_COHORT });
+  return out;
+}
+
+export const ORG_COHORT = "Organization Cohort";
+
+// ================================================================ cohort views (serializable)
+export interface SignalContribution {
+  signal: DriverKey;
+  signalLabel: string;
+  teamMetricSummary: string;
+  peerComparisonText: string;
+  riskDeltaPct: number; // percentage points added to (or removed from) the cohort's risk
+  text: string; // e.g. "Overtime load is 32% above the company median (+6.4% risk)"
+}
+
+/** The cohort "math receipt": how the risk number is built, in plain English. */
+export interface ScoreBreakdown {
+  mode: ScoringMode;
+  method: string;
+  baselineRate: number; // percent
+  baselineLabel: string;
+  signalContributions: SignalContribution[];
+  otherFactorsPct: number | null; // Mode A only: interactions and the categorical fields
+  excludedSignals: { signalLabel: string; reason: string }[];
+  riskScore: number; // percent
+  headcount: number;
+  expectedExits90d: number;
+}
+
+export interface DriverView {
+  driver: DriverKey;
+  name: string;
+  breached: boolean;
+  fromExits: boolean;
+  fallback: boolean;
+  z: number;
+  text: string;
+}
+
+export interface TrendPoint {
+  month: string; // YYYY-MM
+  team: number | null;
+  company: number | null;
+}
+
+export interface TeamView {
+  team: string;
+  headcount: number;
+  risk: number; // percent
+  rag: Rag;
+  driver: string; // primary driver name
+  avg_ctc: number; // NaN when fewer than 5 pay values
+  drivers: DriverView[];
+  trend: TrendPoint[] | null;
+  scoreBreakdown: ScoreBreakdown;
+}
+
+export interface DimensionView {
+  id: DimensionId;
+  tier: number;
+  label: string;
+  description: string;
+  suppressed: boolean;
+  headcount: number;
+  companyRisk: number; // percent, weighted by headcount over shown cohorts
+  teams: TeamView[];
+}
+
+export interface DatasetView {
+  id: string;
+  demo: boolean;
+  mode: ScoringMode;
+  importances: FeatureWeight[] | null;
+  scorecardRules: { signalLabel: string; rule: string; penaltyPct: number; available: boolean; reason: string | null }[];
+  report: { rows: number; duplicates_removed: number; as_of: string; exits: number };
+  warnings: string[];
+  hasCtc: boolean;
+  noPromotion: boolean;
+  sliders: { pay: boolean; promotion: boolean; overtime: boolean };
+  mapping: Mapping;
+  dimensions: DimensionView[];
+  defaultDimension: DimensionId;
+}
+
+interface ViewContext {
+  sd: ScoredData;
+  cohortOfFrame: string[]; // after the small-team rollup
+  active: ActiveRow[]; // active rows shown in this view (a suppressed rollup is removed)
+  activeCohort: string[];
+}
+
+/** Section 1.2: teams under 5 roll up; a rollup still under 5 is suppressed everywhere. */
+function viewContext(sd: ScoredData, spec: DimensionSpec): ViewContext & { suppressed: boolean } {
+  const labels = sd.frame.map(spec.labelOf);
+  const sizes = new Map<string, number>();
+  for (const r of sd.active) sizes.set(labels[r.pos], (sizes.get(labels[r.pos]) ?? 0) + 1);
+  const small = new Set([...sizes].filter(([, s]) => s < MIN_COHORT).map(([t]) => t));
+  const cohortOfFrame = labels.map((l) => (small.has(l) ? OTHER : l));
+  let active = sd.active;
+  let activeCohort = active.map((r) => cohortOfFrame[r.pos]);
+  const suppressed = small.size > 0 && activeCohort.filter((c) => c === OTHER).length < MIN_COHORT;
+  if (suppressed) {
+    const keep = activeCohort.map((c) => c !== OTHER);
+    active = active.filter((_, k) => keep[k]);
+    activeCohort = activeCohort.filter((_, k) => keep[k]);
+  }
+  return { sd, cohortOfFrame, active, activeCohort, suppressed };
+}
+
+function driverValue(r: ActiveRow, d: DriverKey): number {
+  const spec = DRIVERS[d];
+  return spec.driverColumn ? r.promotion_signal : r[spec.feature];
+}
+
+interface CompanyStats {
+  median: Record<DriverKey, number>;
+  sd: Record<DriverKey, number>;
+  count: Record<DriverKey, number>;
+  yesNoOvertime: boolean;
+}
+
+function companyStats(ctx: ViewContext): CompanyStats {
+  const out: CompanyStats = { median: {} as Record<DriverKey, number>, sd: {} as Record<DriverKey, number>,
+    count: {} as Record<DriverKey, number>, yesNoOvertime: false };
+  for (const d of DRIVER_ORDER) {
+    const v = ctx.active.map((r) => driverValue(r, d));
+    out.median[d] = median(v);
+    out.sd[d] = stdPop(v);
+    out.count[d] = v.filter(isNum).length;
+  }
+  out.yesNoOvertime = ctx.active.every((r) => r.overtime_load_proxy === 0 || r.overtime_load_proxy === 20);
+  return out;
+}
+
+interface DriverRow {
   driver: DriverKey;
   value: number;
   company: number;
@@ -1176,36 +1403,17 @@ export interface DriverRow {
   fallback?: boolean;
 }
 
-function driverValue(r: ActiveRow, d: DriverKey): number {
-  const spec = DRIVERS[d];
-  return spec.driverColumn ? r.promotion_signal : r[spec.feature];
-}
-
-/** Adverse-direction distance from the company median, in company standard deviations. */
-function zProfile(data: Dataset, members: ActiveRow[]) {
-  const out = new Map<DriverKey, { value: number; company: number; z: number }>();
-  for (const d of DRIVER_ORDER) {
-    if (data.missing.has(d)) continue;
-    const company = data.active.map((r) => driverValue(r, d));
-    const team = members.map((r) => driverValue(r, d));
-    if (company.filter(isNum).length < MIN_COHORT || team.filter(isNum).length < MIN_COHORT) continue;
-    const sd = stdPop(company);
-    const med = median(company);
-    const value = median(team);
-    const z = sd > 1e-9 ? (DRIVERS[d].sign * (value - med)) / sd : 0;
-    out.set(d, { value, company: med, z: Math.round(z * 1e6) / 1e6 });
-  }
-  return out;
-}
-
-/** Tagged exit-reason counts for a team or department; empty when under 5 exits. */
-function exitTags(data: Dataset, column: "cohort" | "department", value: string): Map<DriverKey, number> {
-  const tags = data.frame
-    .filter((r) => r.attrition_flag === 1 && r[column] === value && r.exit_tag !== null)
-    .map((r) => r.exit_tag as DriverKey);
+/** Tagged exit-reason counts for a cohort or department; empty when under 5 exits. */
+function exitTags(ctx: ViewContext, by: "cohort" | "department", value: string): Map<DriverKey, number> {
   const counts = new Map<DriverKey, number>();
-  if (tags.length < MIN_COHORT) return counts;
-  for (const t of tags) counts.set(t, (counts.get(t) ?? 0) + 1);
+  let n = 0;
+  ctx.sd.frame.forEach((r, i) => {
+    if (r.attrition_flag !== 1 || r.exit_tag === null) return;
+    if ((by === "cohort" ? ctx.cohortOfFrame[i] : r.department) !== value) return;
+    counts.set(r.exit_tag, (counts.get(r.exit_tag) ?? 0) + 1);
+    n++;
+  });
+  if (n < MIN_COHORT) return new Map();
   return new Map([...counts].sort((a, b) => b[1] - a[1]));
 }
 
@@ -1218,16 +1426,24 @@ const RULES: Record<DriverKey, (v: { value: number; company: number }) => boolea
 };
 
 /** Section 4.1: threshold test, z-score ranking, exit-reason tie-break, Green fallback. */
-export function rankDrivers(data: Dataset, cohort: string, rag: Rag): DriverRow[] {
-  const members = data.active.filter((r) => r.cohort === cohort);
-  const profile = zProfile(data, members);
-  const ownTags = exitTags(data, "cohort", cohort);
+function rankDrivers(ctx: ViewContext, stats: CompanyStats, cohort: string, members: ActiveRow[], rag: Rag): DriverRow[] {
+  const ownTags = exitTags(ctx, "cohort", cohort);
   let tieTags = ownTags;
   const departments = [...new Set(members.map((r) => r.department))];
-  if (departments.length === 1 && departments[0] !== "Unknown") tieTags = exitTags(data, "department", departments[0]);
+  if (departments.length === 1 && departments[0] !== "Unknown") tieTags = exitTags(ctx, "department", departments[0]);
   const topTag = ownTags.size ? [...ownTags.keys()][0] : null;
 
-  let rows: DriverRow[] = [...profile].map(([d, v]) => ({ driver: d, ...v, breached: RULES[d](v), fromExits: d === topTag }));
+  let rows: DriverRow[] = [];
+  for (const d of DRIVER_ORDER) {
+    if (ctx.sd.missing.has(d)) continue;
+    const team = members.map((r) => driverValue(r, d));
+    if (stats.count[d] < MIN_COHORT || team.filter(isNum).length < MIN_COHORT) continue;
+    const value = median(team);
+    const med = stats.median[d];
+    const z = stats.sd[d] > 1e-9 ? (DRIVERS[d].sign * (value - med)) / stats.sd[d] : 0;
+    const v = { value, company: med, z: Math.round(z * 1e6) / 1e6 };
+    rows.push({ driver: d, ...v, breached: RULES[d](v), fromExits: d === topTag });
+  }
   rows.sort(
     (a, b) =>
       Number(!(a.breached || a.fromExits)) - Number(!(b.breached || b.fromExits)) ||
@@ -1235,7 +1451,6 @@ export function rankDrivers(data: Dataset, cohort: string, rag: Rag): DriverRow[
       (tieTags.get(b.driver) ?? 0) - (tieTags.get(a.driver) ?? 0) ||
       DRIVER_ORDER.indexOf(a.driver) - DRIVER_ORDER.indexOf(b.driver),
   );
-
   if (rag === "GREEN" && !rows.some((r) => r.breached || r.fromExits)) {
     const tenure = members.map((r) => r.tenure_years).filter(isNum);
     const newShare = tenure.filter((t) => t < 0.5).length / Math.max(tenure.length, 1);
@@ -1252,31 +1467,10 @@ export function rankDrivers(data: Dataset, cohort: string, rag: Rag): DriverRow[
   return rows;
 }
 
-function teamTable(data: Dataset): TeamRow[] {
-  const groups = new Map<string, ActiveRow[]>();
-  for (const r of data.active) groups.set(r.cohort, [...(groups.get(r.cohort) ?? []), r]);
-  const rows: TeamRow[] = [];
-  for (const [cohort, g] of [...groups].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    if (g.length < MIN_COHORT) continue;
-    const risk = mean(g.map((r) => r.p)) * 100;
-    const rag = ragOf(risk);
-    const pay = g.map((r) => r.annual_ctc).filter(isNum);
-    rows.push({
-      team: cohort,
-      headcount: g.length,
-      risk,
-      rag,
-      driver: DRIVERS[rankDrivers(data, cohort, rag)[0].driver].name,
-      avg_ctc: pay.length >= MIN_COHORT ? mean(pay) : NaN,
-    });
-  }
-  return rows.sort((a, b) => b.risk - a.risk);
-}
-
 const pct0 = (v: number) => `${Math.round(v * 100)}%`;
 
 /** Plain-English reason, built only from cohort medians. */
-export function explain(row: DriverRow, data: Dataset): string {
+function explain(row: DriverRow, sd: ScoredData, stats: CompanyStats): string {
   const { value: v, company: c } = row;
   if (!isNum(v)) return "No adverse signal found. Growth conversations are the default for proactive retention.";
   let text: string;
@@ -1286,14 +1480,12 @@ export function explain(row: DriverRow, data: Dataset): string {
       break;
     case "growth":
       text = `Typical time since last promotion is ${v.toFixed(0)} months, against ${c.toFixed(0)} across the company.${
-        data.noPromotion ? " This is estimated from tenure, as the file has no promotion data." : ""}`;
+        sd.noPromotion ? " This is estimated from tenure, as the file has no promotion data." : ""}`;
       break;
     case "overtime":
-      if (data.active.every((r) => r.overtime_load_proxy === 0 || r.overtime_load_proxy === 20)) {
-        text = `${v >= 10 ? "Most" : "Fewer than half"} of this team work overtime.`; // Yes/No column
-      } else {
-        text = `Typical overtime load is ${v.toFixed(0)} hours, against ${c.toFixed(0)} across the company.`;
-      }
+      text = stats.yesNoOvertime
+        ? `${v >= 10 ? "Most" : "Fewer than half"} of this team work overtime.` // Yes/No column
+        : `Typical overtime load is ${v.toFixed(0)} hours, against ${c.toFixed(0)} across the company.`;
       break;
     case "manager":
       text = `Past attrition under this team's reporting line is ${(v * 100).toFixed(1)}%, against ${(c * 100).toFixed(1)}% across the company.`;
@@ -1303,24 +1495,109 @@ export function explain(row: DriverRow, data: Dataset): string {
   }
   if (row.fromExits) text += " It is also the most common reason given in this team's past exits.";
   if (row.fallback) text += " Nothing is above threshold, so this is the default focus for a healthy team.";
-  return text;
+  const gap = Math.abs(row.z) >= 0.05
+    ? ` ${Math.abs(row.z).toFixed(1)} standard deviations ${row.z > 0 ? "worse" : "better"} than the company median.`
+    : " In line with the company median.";
+  return text + gap;
 }
 
-export interface TrendPoint {
-  month: string; // YYYY-MM
-  team: number | null;
-  company: number | null;
+function fmtMetric(d: DriverKey, v: number, yesNo: boolean): string {
+  if (!isNum(v)) return "n/a";
+  switch (d) {
+    case "compensation":
+      return `${Math.round(v * 100)}% of peer pay`;
+    case "growth":
+      return `${v.toFixed(0)} months`;
+    case "overtime":
+      return yesNo ? (v >= 10 ? "works overtime" : "no overtime") : `${v.toFixed(1)} h`;
+    case "early_tenure":
+      return `${v.toFixed(1)} years`;
+    default:
+      return `${(v * 100).toFixed(1)}%`;
+  }
 }
 
-/** Monthly exits per 100 employees for the cohort and company; null when there are no dates. */
-export function exitTrend(data: Dataset, cohort: string): TrendPoint[] | null {
-  const f = data.frame;
+function relText(label: string, team: number, company: number): string {
+  if (!isNum(team) || !isNum(company)) return `${label} could not be compared`;
+  if (Math.abs(company) < 1e-9) {
+    return Math.abs(team) < 1e-9 ? `${label} matches the company median` : `${label} is above a company median of zero`;
+  }
+  const rel = ((team - company) / Math.abs(company)) * 100;
+  if (Math.abs(rel) < 0.5) return `${label} is in line with the company median`;
+  return `${label} is ${Math.round(Math.abs(rel))}% ${rel > 0 ? "above" : "below"} the company median`;
+}
+
+function breakdown(ctx: ViewContext, members: ActiveRow[], risk: number, baselinePct: number): ScoreBreakdown {
+  const sd = ctx.sd;
+  const yesNo = ctx.active.every((r) => r.overtime_load_proxy === 0 || r.overtime_load_proxy === 20);
+  const contributions: SignalContribution[] = [];
+  const excluded: { signalLabel: string; reason: string }[] = [];
+  for (const d of SIGNAL_ORDER) {
+    const s = SIGNALS[d];
+    if (!sd.available[d]) {
+      const reason = d === "manager" && !sd.missing.has("manager")
+        ? "No exit history to learn manager attrition from."
+        : s.missingReason;
+      excluded.push({ signalLabel: s.label, reason });
+      continue;
+    }
+    const f = s.feature;
+    const teamMed = median(members.map((r) => r[f]));
+    const compMed = sd.medians[f];
+    const delta = mean(members.map((r) => r.contrib[d])) * 100;
+    const flaggedShare = members.filter((r) => isNum(r[f]) && s.flagged(r[f], compMed)).length / members.length;
+    const medians = `Team median ${fmtMetric(d, teamMed, yesNo)} vs company ${fmtMetric(d, compMed, yesNo)}.`;
+    // Mode B points come from who meets the rule; Mode A points from moving the signal to the median
+    const peerComparisonText = sd.mode === "B"
+      ? `${Math.round(flaggedShare * 100)}% of the team ${s.meets}`
+      : relText(s.metric, teamMed, compMed);
+    const teamMetricSummary = sd.mode === "B"
+      ? `${medians} Each person who meets the rule adds +${(s.penalty * 100).toFixed(0)}% to their score.`
+      : `${medians} Risk change if each person's value were moved to the company median.`;
+    contributions.push({
+      signal: d,
+      signalLabel: s.label,
+      teamMetricSummary,
+      peerComparisonText,
+      riskDeltaPct: Math.round(delta * 10) / 10,
+      text: `${peerComparisonText} (${fmtDelta(delta)} risk)`,
+    });
+  }
+  contributions.sort((a, b) => Math.abs(b.riskDeltaPct) - Math.abs(a.riskDeltaPct));
+  const explained = contributions.reduce((a, c) => a + c.riskDeltaPct, 0);
+  return {
+    mode: sd.mode,
+    method: sd.mode === "A"
+      ? "Learned from this file's own exits (Random Forest, scored out-of-bag)."
+      : "Transparent HR risk scorecard: an 8% baseline plus a fixed penalty for each signal a person meets, capped at 4–38%.",
+    baselineRate: Math.round(baselinePct * 10) / 10,
+    baselineLabel: sd.mode === "A" ? "Company average risk" : "Scorecard baseline",
+    signalContributions: contributions,
+    otherFactorsPct: sd.mode === "A" ? Math.round((risk - baselinePct - explained) * 10) / 10 : null,
+    excludedSignals: excluded,
+    riskScore: risk,
+    headcount: members.length,
+    expectedExits90d: Math.round(members.length * (risk / 100)),
+  };
+}
+
+// --- exit trendline (monthly exits per 100 employees) ---
+interface TrendBase {
+  months: number[];
+  exits: number[];
+  start: number[];
+  left: boolean[];
+  dated: boolean[];
+}
+
+function trendBase(sd: ScoredData): TrendBase | null {
+  const f = sd.frame;
   const monthIdx = (s: string | null) => {
     const m = s?.match(/^(\d{4})-(\d{2})$/);
     return m ? +m[1] * 12 + (+m[2] - 1) : NaN;
   };
   const exits = f.map((r) => monthIdx(r.exit_month));
-  const asOfM = monthIdx(data.report.as_of.slice(0, 7));
+  const asOfM = monthIdx(sd.report.as_of.slice(0, 7));
   const left = f.map((r) => r.attrition_flag === 1);
   const valid = exits.filter((m, i) => left[i] && isNum(m) && m <= asOfM);
   if (!valid.length) return null;
@@ -1334,36 +1611,147 @@ export function exitTrend(data: Dataset, cohort: string): TrendPoint[] | null {
     return d.getUTCFullYear() * 12 + d.getUTCMonth();
   });
   const dated = f.map((_, i) => !left[i] || isNum(exits[i]));
-  const rate = (mask: boolean[]) =>
-    months.map((m) => {
-      let n = 0;
-      let out = 0;
-      for (let i = 0; i < f.length; i++) {
-        if (!(mask[i] && dated[i] && start[i] <= m && (!left[i] || exits[i] >= m))) continue;
-        n++;
-        if (left[i] && exits[i] === m) out++;
-      }
-      return n >= MIN_COHORT ? (100 * out) / n : null; // months with under 5 people are masked
-    });
-  const team = rate(f.map((r) => r.cohort === cohort));
-  const company = rate(f.map(() => true));
-  return months.map((m, k) => ({
-    month: `${Math.floor(m / 12)}-${String((m % 12) + 1).padStart(2, "0")}`,
-    team: team[k],
-    company: company[k],
-  }));
+  return { months, exits, start, left, dated };
 }
 
-export function simulate(data: Dataset, cohort: string, raisePct: number, promoPct: number, otPct: number): number {
-  const members = data.active.filter((r) => r.cohort === cohort);
+function trendRates(tb: TrendBase, members: number[]): (number | null)[] {
+  return tb.months.map((m) => {
+    let n = 0;
+    let out = 0;
+    for (const i of members) {
+      if (!(tb.dated[i] && tb.start[i] <= m && (!tb.left[i] || tb.exits[i] >= m))) continue;
+      n++;
+      if (tb.left[i] && tb.exits[i] === m) out++;
+    }
+    return n >= MIN_COHORT ? (100 * out) / n : null; // months with under 5 people are masked
+  });
+}
+
+const ymLabel = (m: number) => `${Math.floor(m / 12)}-${String((m % 12) + 1).padStart(2, "0")}`;
+
+/** All cohorts of one grouping dimension, with drivers, trendline and math receipt. */
+export function buildDimensionView(sd: ScoredData, spec: DimensionSpec, tb: TrendBase | null,
+  companyTrend: (number | null)[] | null): DimensionView {
+  const ctx = viewContext(sd, spec);
+  const stats = companyStats(ctx);
+  const groups = new Map<string, ActiveRow[]>();
+  ctx.active.forEach((r, k) => {
+    const c = ctx.activeCohort[k];
+    const arr = groups.get(c);
+    if (arr) arr.push(r);
+    else groups.set(c, [r]);
+  });
+  const frameMembers = new Map<string, number[]>();
+  ctx.cohortOfFrame.forEach((c, i) => {
+    const arr = frameMembers.get(c);
+    if (arr) arr.push(i);
+    else frameMembers.set(c, [i]);
+  });
+  const baselinePct = sd.mode === "A" ? mean(ctx.active.map((r) => r.p)) * 100 : SCORECARD.baseline * 100;
+
+  const teams: TeamView[] = [];
+  for (const [cohort, g] of [...groups].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    if (g.length < MIN_COHORT) continue;
+    const risk = mean(g.map((r) => r.p)) * 100;
+    const rag = ragOf(risk);
+    const ranked = rankDrivers(ctx, stats, cohort, g, rag);
+    const pay = g.map((r) => r.annual_ctc).filter(isNum);
+    teams.push({
+      team: cohort,
+      headcount: g.length,
+      risk,
+      rag,
+      driver: DRIVERS[ranked[0].driver].name,
+      avg_ctc: pay.length >= MIN_COHORT ? mean(pay) : NaN,
+      drivers: ranked.map((r) => ({
+        driver: r.driver,
+        name: DRIVERS[r.driver].name,
+        breached: r.breached,
+        fromExits: r.fromExits,
+        fallback: Boolean(r.fallback),
+        z: r.z,
+        text: explain(r, sd, stats),
+      })),
+      trend: tb && companyTrend
+        ? trendRates(tb, frameMembers.get(cohort) ?? []).map((v, k) => ({
+          month: ymLabel(tb.months[k]), team: v, company: companyTrend[k],
+        }))
+        : null,
+      scoreBreakdown: breakdown(ctx, g, risk, baselinePct),
+    });
+  }
+  teams.sort((a, b) => b.risk - a.risk);
+  const headcount = teams.reduce((s, t) => s + t.headcount, 0);
+  return {
+    id: spec.id,
+    tier: spec.tier,
+    label: spec.label,
+    description: spec.description,
+    suppressed: ctx.suppressed,
+    headcount,
+    companyRisk: headcount ? teams.reduce((s, t) => s + t.risk * t.headcount, 0) / headcount : 0,
+    teams,
+  };
+}
+
+/** Everything the UI needs, at cohort level only. Safe to send out of the worker. */
+export function buildDatasetView(sd: ScoredData): DatasetView {
+  const tb = trendBase(sd);
+  const companyTrend = tb ? trendRates(tb, sd.frame.map((_, i) => i)) : null;
+  const dimensions = detectDimensions(sd)
+    .map((spec) => buildDimensionView(sd, spec, tb, companyTrend))
+    // valid: at least one named cohort with n >= 5 (the organization cohort counts as named)
+    .filter((d) => d.teams.some((t) => t.team !== OTHER));
+  return {
+    id: sd.id,
+    demo: sd.demo,
+    mode: sd.mode,
+    importances: sd.importances,
+    scorecardRules: SIGNAL_ORDER.map((d) => ({
+      signalLabel: SIGNALS[d].label,
+      rule: SIGNALS[d].rule,
+      penaltyPct: SIGNALS[d].penalty * 100,
+      available: sd.available[d],
+      reason: sd.available[d] ? null : d === "manager" && !sd.missing.has("manager")
+        ? "No exit history to learn manager attrition from."
+        : SIGNALS[d].missingReason,
+    })),
+    report: { rows: sd.report.rows, duplicates_removed: sd.report.duplicates_removed, as_of: sd.report.as_of,
+      exits: sd.report.exits },
+    warnings: sd.warnings,
+    hasCtc: sd.hasCtc,
+    noPromotion: sd.noPromotion,
+    // A slider does nothing when its signal cannot move the score, so say so
+    sliders: { pay: sd.available.compensation, promotion: sd.available.growth, overtime: sd.available.overtime },
+    mapping: sd.mapping,
+    dimensions,
+    defaultDimension: dimensions[0]?.id ?? "organization",
+  };
+}
+
+/** What-if run for one cohort. Returns the new cohort risk in percent. */
+export function simulate(sd: ScoredData, dimension: DimensionId, cohort: string, raisePct: number,
+  promoPct: number, otPct: number): number | null {
+  const spec = detectDimensions(sd).find((d) => d.id === dimension);
+  if (!spec) return null;
+  const ctx = viewContext(sd, spec);
+  const members = ctx.active.filter((_, k) => ctx.activeCohort[k] === cohort);
+  if (members.length < MIN_COHORT) return null; // Section 1.2: simulator disabled under 5
   const changed = members.map((r) => ({
     ...r,
     ctc_peer_ratio: r.ctc_peer_ratio * (1 + raisePct / 100),
     months_since_promotion_proxy: r.months_since_promotion_proxy * (1 - promoPct / 100),
     overtime_load_proxy: r.overtime_load_proxy * (1 - otPct / 100),
   }));
-  const p = data.model.score(changed as unknown as ModelRow[], data.own ? members.map((r) => r.pos) : null);
-  return mean(p) * 100;
+  if (sd.mode === "A" && sd.model) {
+    return mean(sd.model.score(changed as unknown as ModelRow[], members.map((r) => r.pos))) * 100;
+  }
+  return mean(changed.map((r) => scorecard(r, sd.available, sd.medians).p)) * 100;
+}
+
+/** 1,000 synthetic employees with a Team column, so the sandbox shows every tier. */
+export function demoPopulation(): ProcessResult {
+  return generateSyntheticBaseline(1000, DEMO_SEED, true);
 }
 
 // ================================================================ upload flow

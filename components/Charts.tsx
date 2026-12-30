@@ -16,7 +16,7 @@ import {
   YAxis,
   type BarShapeProps,
 } from "recharts";
-import { fmtRisk, type TeamRow, type TrendPoint } from "@/lib/retentionEngine";
+import { fmtRisk, type TeamView, type TrendPoint } from "@/lib/retentionEngine";
 import { AMBER_FROM, RAG, RED_ABOVE, type Rag } from "@/lib/rulebook";
 
 const AXIS = { fontSize: 12, fill: "#475569" };
@@ -32,7 +32,7 @@ function TeamTick({ x, y, payload, max = 34 }: { x?: number; y?: number; payload
   );
 }
 
-function RiskTooltip({ active, payload }: { active?: boolean; payload?: { payload: TeamRow }[] }) {
+function RiskTooltip({ active, payload }: { active?: boolean; payload?: { payload: TeamView }[] }) {
   if (!active || !payload?.length) return null;
   const t = payload[0].payload;
   return (
@@ -46,12 +46,12 @@ function RiskTooltip({ active, payload }: { active?: boolean; payload?: { payloa
 }
 
 function ragShape(props: BarShapeProps) {
-  const rag = (props.payload as TeamRow).rag;
+  const rag = (props.payload as TeamView).rag;
   const { x, y, width, height } = props;
   return <rect x={x} y={y} width={Math.max(width, 0)} height={height} rx={4} fill={RAG[rag].hex} />;
 }
 
-export function RiskChart({ teams }: { teams: TeamRow[] }) {
+export function RiskChart({ teams }: { teams: TeamView[] }) {
   const top = Math.ceil(Math.max(25, Math.max(...teams.map((t) => t.risk)) * 1.05) / 5) * 5;
   const ticks = Array.from({ length: top / 5 + 1 }, (_, k) => k * 5);
   const height = 90 + 30 * teams.length;
